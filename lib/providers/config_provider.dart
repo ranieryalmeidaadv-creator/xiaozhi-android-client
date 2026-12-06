@@ -36,6 +36,42 @@ class ConfigProvider extends ChangeNotifier {
             .map((json) => XiaozhiConfig.fromJson(jsonDecode(json)))
             .toList();
 
+    // Primeira instalação: perfis da família, todos no mesmo servidor.
+    if (_xiaozhiConfigs.isEmpty) {
+      const server = 'ws://100.70.114.100:8000/xiaozhi/v1/';
+      _xiaozhiConfigs = [
+        XiaozhiConfig(
+          id: 'family-raniery',
+          name: 'Raniery',
+          websocketUrl: server,
+          macAddress: '70:12:41:5b:c5:1c',
+          token: 'test-token',
+        ),
+        XiaozhiConfig(
+          id: 'family-marina',
+          name: 'Marina',
+          websocketUrl: server,
+          macAddress: '70:12:41:5b:c5:1d',
+          token: 'test-token',
+        ),
+        XiaozhiConfig(
+          id: 'family-bernardo',
+          name: 'Bernardo',
+          websocketUrl: server,
+          macAddress: '70:12:41:5b:c5:1e',
+          token: 'test-token',
+        ),
+        XiaozhiConfig(
+          id: 'family-luisa',
+          name: 'Luísa',
+          websocketUrl: server,
+          macAddress: '70:12:41:5b:c5:1f',
+          token: 'test-token',
+        ),
+      ];
+      await _saveConfigs();
+    }
+
     // 加载多个Dify配置
     final difyConfigsJson = prefs.getStringList('difyConfigs') ?? [];
     _difyConfigs =
