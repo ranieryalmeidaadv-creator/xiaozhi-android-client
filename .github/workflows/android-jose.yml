@@ -1,0 +1,55 @@
+name: Build Jose Android APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Build Android debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.29.2'
+          channel: 'stable'
+          cache: true
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Fix PCM Player namespace
+        run: |
+          PCM_GRADLE_FILE="/home/runner/.pub-cache/hosted/pub.dev/flutter_pcm_player-0.0.1/android/build.gradle"
+          PCM_MANIFEST_FILE="/home/runner/.pub-cache/hosted/pub.dev/flutter_pcm_player-0.0.1/android/src/main/AndroidManifest.xml"
+          if [ -f "$PCM_GRADLE_FILE" ]; then
+            if ! grep -q "namespace" "$PCM_GRADLE_FILE"; then
+              sed -i '/android {/a \\    namespace "com.lhht.flutter_pcm_player"' "$PCM_GRADLE_FILE"
+            else
+              sed -i 's/namespace "com.example.flutter_pcm_player"/namespace "com.lhht.flutter_pcm_player"/' "$PCM_GRADLE_FILE"
+            fi
+          fi
+          if [ -f "$PCM_MANIFEST_FILE" ]; then
+            sed -i 's/package="com.example.flutter_pcm_player"/package="com.lhht.flutter_pcm_player"/' "$PCM_MANIFEST_FILE"
+          fi
+          echo 'android.namespace=com.lhht.flutter_pcm_player' >> "/home/runner/.pub-cache/hosted/pub.dev/flutter_pcm_player-0.0.1/android/gradle.properties"
+
+      - name: Build APK
+        run: flutter build apk --debug
+
+      - name: Rename APK
+        run: |
+          cd build/app/outputs/flutter-apk/
+          mv app-debug.apk jose-debug.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: jose-android-debug
+          path: build/app/outputs/flutter-apk/jose-debug.apk

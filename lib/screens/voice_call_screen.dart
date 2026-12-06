@@ -6,6 +6,8 @@ import 'package:ai_assistant/models/message.dart';
 import 'package:ai_assistant/models/xiaozhi_config.dart';
 import 'package:ai_assistant/providers/conversation_provider.dart';
 import 'package:ai_assistant/services/xiaozhi_service.dart';
+import 'package:ai_assistant/utils/audio_util.dart';
+import 'package:ai_assistant/widgets/pixel_avatar.dart';
 import 'dart:async';
 import 'dart:io';
 
@@ -28,7 +30,8 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
   late XiaozhiService _xiaozhiService;
   bool _isConnected = false;
   bool _isSpeaking = false;
-  String _statusText = '正在连接...';
+  bool _isPlayingTts = false;
+  String _statusText = 'Conectando...';
   Timer? _callTimer;
   Duration _callDuration = Duration.zero;
   bool _serverReady = false;
@@ -36,6 +39,13 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
   late AnimationController _animationController;
   final List<double> _audioLevels = List.filled(30, 0.05);
   Timer? _audioVisualizerTimer;
+
+  JoseMood get _joseMood {
+    if (!_isConnected) return JoseMood.disconnected;
+    if (_isPlayingTts) return JoseMood.speaking;
+    if (_isSpeaking) return JoseMood.listening;
+    return JoseMood.idle;
+  }
 
   @override
   void initState() {
@@ -126,7 +136,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
 
   void _connectToVoiceService() async {
     setState(() {
-      _statusText = '正在准备...';
+      _statusText = 'Preparando...';
     });
 
     try {
@@ -134,14 +144,14 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
       await _xiaozhiService.switchToVoiceCallMode();
 
       setState(() {
-        _statusText = '已连接';
+        _statusText = 'Conectado';
         _isConnected = true;
       });
 
       // 显示连接成功的提示
       if (mounted) {
         _showCustomSnackbar(
-          message: '已进入语音通话模式',
+          message: 'Modo de voz ativado',
           icon: Icons.check_circle,
           iconColor: Colors.greenAccent,
         );
@@ -153,21 +163,21 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
       Provider.of<ConversationProvider>(context, listen: false).addMessage(
         conversationId: widget.conversation.id,
         role: MessageRole.assistant,
-        content: '语音通话已开始',
+        content: 'Conversa iniciada',
       );
 
       // 直接开始录音
       _startSpeaking();
     } catch (e) {
       setState(() {
-        _statusText = '准备失败';
+        _statusText = 'Falha ao preparar';
         _isConnected = false;
       });
       print('准备失败: $e');
 
       if (mounted) {
         _showCustomSnackbar(
-          message: '进入语音通话模式失败: $e',
+          message: 'Falha ao ativar modo de voz: $e',
           icon: Icons.error_outline,
           iconColor: Colors.redAccent,
         );
@@ -194,7 +204,8 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
             _audioLevels[i] = _audioLevels[i + 1];
           }
 
-          if (_isSpeaking) {
+          _isPlayingTts = AudioUtil.isPlaying;
+          if (_isPlayingTts) {
             _audioLevels[_audioLevels.length - 1] =
                 0.05 + (0.6 * (0.5 + 0.5 * _animationController.value));
           } else {
@@ -220,7 +231,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
             .then((_) {
               if (mounted) {
                 _showCustomSnackbar(
-                  message: '正在录音...',
+                  message: 'Ouvindo...',
                   icon: Icons.mic,
                   iconColor: Colors.greenAccent,
                 );
@@ -235,7 +246,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
                 });
 
                 _showCustomSnackbar(
-                  message: '开始录音失败: $e',
+                  message: 'Falha ao ouvir: $e',
                   icon: Icons.error,
                   iconColor: Colors.redAccent,
                 );
@@ -250,7 +261,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
 
         if (mounted) {
           _showCustomSnackbar(
-            message: '开始录音失败: $e',
+            message: 'Falha ao ouvir: $e',
             icon: Icons.error,
             iconColor: Colors.redAccent,
           );
@@ -266,7 +277,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
 
     if (mounted) {
       _showCustomSnackbar(
-        message: '已发送打断信号',
+        message: 'Interrupção enviada',
         icon: Icons.pan_tool,
         iconColor: Colors.orangeAccent,
       );
@@ -356,35 +367,12 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                // 圆形头像
+                // Avatar pixel art do José.
                 Hero(
                   tag: 'avatar_${widget.conversation.id}',
-                  child: Container(
-                    width: 120,
-                    height: 120,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withOpacity(0.3),
-                          blurRadius: 15,
-                          spreadRadius: 2,
-                        ),
-                      ],
-                      gradient: LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [
-                          Theme.of(
-                            context,
-                          ).colorScheme.primary.withOpacity(0.9),
-                          Theme.of(context).colorScheme.primaryContainer,
-                        ],
-                      ),
-                    ),
-                  ),
+                  child: PixelAvatar(mood: _joseMood, size: 220),
                 ),
-                const SizedBox(height: 24),
+                const SizedBox(height: 16),
 
                 // 名称显示
                 Text(
@@ -437,7 +425,11 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
                       ),
                       const SizedBox(width: 8),
                       Text(
-                        _isSpeaking ? '$_statusText (正在录音)' : _statusText,
+                        _isPlayingTts
+                            ? 'José está falando...'
+                            : _isSpeaking
+                                ? 'Ouvindo...'
+                                : _statusText,
                         style: TextStyle(
                           color: _isConnected ? Colors.green : Colors.red,
                           fontSize: 16,
@@ -451,7 +443,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
 
                 // 通话时长
                 Text(
-                  '通话时长: ${_formatDuration(_callDuration)}',
+                  'Tempo de conversa: ${_formatDuration(_callDuration)}',
                   style: TextStyle(
                     color: Colors.white.withOpacity(0.8),
                     fontSize: 16,
