@@ -27,7 +27,7 @@ class VoiceCallScreen extends StatefulWidget {
 
 class _VoiceCallScreenState extends State<VoiceCallScreen>
     with SingleTickerProviderStateMixin {
-  late XiaozhiService _xiaozhiService;
+  XiaozhiService? _xiaozhiService;
   bool _isConnected = false;
   bool _isSpeaking = false;
   bool _isPlayingTts = false;
@@ -35,6 +35,10 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
   Timer? _callTimer;
   Duration _callDuration = Duration.zero;
   bool _serverReady = false;
+  JoseMood _mood = JoseMood.idle;
+  String _avatarMessage = 'Conectando...';
+  String _lastUserText = '';
+  final StringBuffer _assistantBuffer = StringBuffer();
 
   late AnimationController _animationController;
   final List<double> _audioLevels = List.filled(30, 0.05);
@@ -42,9 +46,67 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
 
   JoseMood get _joseMood {
     if (!_isConnected) return JoseMood.disconnected;
-    if (_isPlayingTts) return JoseMood.speaking;
-    if (_isSpeaking) return JoseMood.listening;
-    return JoseMood.idle;
+    return _mood;
+  }
+
+  void _setJoseState(JoseMood mood, String message) {
+    if (!mounted) return;
+    setState(() {
+      _mood = mood;
+      _avatarMessage = message;
+    });
+  }
+
+  JoseMood _moodFromEmotion(String emotion) {
+    switch (emotion) {
+      case 'sad':
+      case 'crying':
+        return JoseMood.sad;
+      case 'loving':
+      case 'kissy':
+        return JoseMood.love;
+      case 'confused':
+        return JoseMood.confused;
+      case 'thinking':
+        return JoseMood.thinking;
+      case 'sleepy':
+        return JoseMood.sleepy;
+      case 'funny':
+      case 'laughing':
+      case 'happy':
+        return JoseMood.happy;
+      default:
+        return JoseMood.listening;
+    }
+  }
+
+  JoseMood _moodForSpokenText(String text) {
+    final lowered = text.toLowerCase();
+    if (lowered.contains('desculpe') ||
+        lowered.contains('não sei') ||
+        lowered.contains('nao sei') ||
+        lowered.contains('não encontrei') ||
+        lowered.contains('nao encontrei') ||
+        lowered.contains('que pena')) {
+      return JoseMood.sad;
+    }
+    if (lowered.contains('te amo') ||
+        lowered.contains('amo você') ||
+        lowered.contains('amo voce') ||
+        lowered.contains('adoro')) {
+      return JoseMood.love;
+    }
+    if (lowered.contains('não entendi') || lowered.contains('nao entendi')) {
+      return JoseMood.confused;
+    }
+    if (lowered.contains('que legal') ||
+        lowered.contains('parabéns') ||
+        lowered.contains('parabens') ||
+        lowered.contains('haha') ||
+        lowered.contains('piada')) {
+      return JoseMood.happy;
+    }
+    return JoseMood.speaking;
   }
 
   @override
@@ -82,80 +144,161 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
       duration: const Duration(milliseconds: 1000),
     )..repeat(reverse: true);
 
-    // 获取XiaozhiService实例
-    _xiaozhiService = XiaozhiService(
-      websocketUrl: widget.xiaozhiConfig.websocketUrl,
-      macAddress: widget.xiaozhiConfig.macAddress,
-      token: widget.xiaozhiConfig.token,
-      sessionId: widget.conversation.id,
-    );
-
-    // 设置消息监听器
-    _xiaozhiService.setMessageListener(_handleServerMessage);
-
-    // 连接并切换到语音通话模式
+    // A instância é criada em _connectToVoiceService com o perfil correto.
     _connectToVoiceService();
     _startAudioVisualizer();
   }
 
   void _handleServerMessage(dynamic message) {
-    // 处理服务器发来的消息
-    if (message is Map<String, dynamic> && message['type'] == 'hello') {
-      print('收到服务器hello消息: $message');
-      setState(() {
-        _serverReady = true;
-      });
+    if (message is! Map<String, dynamic>) return;
+    final type = message['type'];
+    final state = message['state'];
 
-      // 服务器准备好后延迟短暂时间再自动开始录音
-      // 这样可以确保会话ID已经被正确设置
+    if (type == 'hello') {
+      print('收到服务器hello消息: $message');
+      if (mounted) setState(() => _serverReady = true);
+      _setJoseState(JoseMood.listening, 'Ouvindo...');
       if (_isConnected && !_isSpeaking) {
-        // 延迟1秒，确保服务端和客户端都已准备就绪
-        Future.delayed(const Duration(milliseconds: 1000), () {
+        Future.delayed(const Duration(milliseconds: 700), () {
           if (mounted && _isConnected && !_isSpeaking) {
             print('准备开始录音...');
             _startSpeaking();
           }
         });
       }
+      return;
     }
+
+    if (type == 'stt') {
+      final text = (message['text'] ?? '').toString().trim();
+      if (text.isNotEmpty) {
+        _lastUserText = text;
+        _assistantBuffer.clear();
+        _addConversationMessage(MessageRole.user, text);
+        if (_mood != JoseMood.searching) {
+          _setJoseState(JoseMood.thinking, 'Pensando...');
+        }
+      }
+      return;
+    }
+
+    if (type == 'state') {
+      final label = (message['text'] ?? '').toString();
+      switch (state) {
+        case 'thinking':
+          _setJoseState(JoseMood.thinking, label.isEmpty ? 'Pensando...' : label);
+          break;
+        case 'searching':
+          _setJoseState(JoseMood.searching, label.isEmpty ? 'Buscando...' : label);
+          break;
+        case 'speaking':
+          _setJoseState(JoseMood.speaking, label.isEmpty ? 'Falando...' : label);
+          break;
+        case 'listening':
+          _setJoseState(JoseMood.listening, label.isEmpty ? 'Ouvindo...' : label);
+          break;
+        case 'error':
+          _setJoseState(JoseMood.error, label.isEmpty ? 'Ops!' : label);
+          break;
+      }
+      return;
+    }
+
+    if (type == 'llm') {
+      final emotion = (message['emotion'] ?? '').toString();
+      if (emotion.isNotEmpty) {
+        _setJoseState(_moodFromEmotion(emotion), 'Falando...');
+      }
+      return;
+    }
+
+    if (type == 'tts') {
+      if (state == 'start' || state == 'sentence_start') {
+        final text = (message['text'] ?? '').toString();
+        if (text.isNotEmpty) {
+          if (_assistantBuffer.isNotEmpty) _assistantBuffer.write(' ');
+          _assistantBuffer.write(text);
+        }
+        final spokenMood = _moodForSpokenText(text);
+        _setJoseState(
+          spokenMood == JoseMood.speaking ? JoseMood.speaking : spokenMood,
+          'Falando...',
+        );
+      } else if (state == 'stop') {
+        final answer = _assistantBuffer.toString().trim();
+        if (answer.isNotEmpty) {
+          _addConversationMessage(MessageRole.assistant, answer);
+        }
+        _assistantBuffer.clear();
+        _setJoseState(JoseMood.listening, 'Ouvindo...');
+      }
+      return;
+    }
+
+    if (type == 'error') {
+      _setJoseState(JoseMood.error, 'Ops!');
+    }
+  }
+
+  void _addConversationMessage(MessageRole role, String content) {
+    if (!mounted || content.trim().isEmpty) return;
+    unawaited(
+      Provider.of<ConversationProvider>(
+        context,
+        listen: false,
+      ).addMessage(
+        conversationId: widget.conversation.id,
+        role: role,
+        content: content.trim(),
+      ),
+    );
   }
 
   @override
   void dispose() {
-    // 切换回普通聊天模式
-    _xiaozhiService.switchToChatMode();
     _callTimer?.cancel();
     _audioVisualizerTimer?.cancel();
     _animationController.dispose();
-
-    // 确保停止所有音频播放
-    _xiaozhiService.stopPlayback();
-
+    final service = _xiaozhiService;
+    if (service != null) {
+      service.switchToChatMode();
+      service.stopPlayback();
+    }
     super.dispose();
   }
 
   void _connectToVoiceService() async {
     setState(() {
       _statusText = 'Preparando...';
+      _avatarMessage = 'Conectando...';
     });
 
     try {
-      // 切换到语音通话模式
-      await _xiaozhiService.switchToVoiceCallMode();
+      final service = await XiaozhiService.createFresh(
+        websocketUrl: widget.xiaozhiConfig.websocketUrl,
+        macAddress: widget.xiaozhiConfig.macAddress,
+        token: widget.xiaozhiConfig.token,
+        sessionId: widget.conversation.id,
+      );
+      _xiaozhiService = service;
+      service.setMessageListener(_handleServerMessage);
+      await service.connect();
 
+      // 切换到语音通话模式
+      await service.switchToVoiceCallMode();
+
+      if (!mounted) return;
       setState(() {
         _statusText = 'Conectado';
         _isConnected = true;
       });
+      _setJoseState(JoseMood.listening, 'Ouvindo...');
 
-      // 显示连接成功的提示
-      if (mounted) {
-        _showCustomSnackbar(
-          message: 'Modo de voz ativado',
-          icon: Icons.check_circle,
-          iconColor: Colors.greenAccent,
-        );
-      }
+      _showCustomSnackbar(
+        message: 'Modo de voz ativado',
+        icon: Icons.check_circle,
+        iconColor: Colors.greenAccent,
+      );
 
       _startCallTimer();
 
@@ -166,13 +309,23 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
         content: 'Conversa iniciada',
       );
 
-      // 直接开始录音
-      _startSpeaking();
+      // Se o hello chegou antes de _isConnected, começa agora.
+      if (_serverReady && !_isSpeaking) {
+        _startSpeaking();
+      } else {
+        Future.delayed(const Duration(seconds: 2), () {
+          if (mounted && _isConnected && !_isSpeaking) {
+            _startSpeaking();
+          }
+        });
+      }
     } catch (e) {
-      setState(() {
-        _statusText = 'Falha ao preparar';
-        _isConnected = false;
-      });
+      if (mounted) {
+        setState(() {
+          _statusText = 'Falha ao preparar';
+          _isConnected = false;
+        });
+      }
       print('准备失败: $e');
 
       if (mounted) {
@@ -219,53 +372,51 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
 
   // 开始录音
   void _startSpeaking() {
-    if (!_isSpeaking) {
+    final service = _xiaozhiService;
+    if (service == null || _isSpeaking) return;
+    setState(() {
+      _isSpeaking = true;
+    });
+    _setJoseState(JoseMood.listening, 'Ouvindo...');
+
+    try {
+      // 开始录音并订阅音频流
+      service
+          .startListeningCall()
+          .then((_) {
+            if (mounted) {
+              _setJoseState(JoseMood.listening, 'Ouvindo...');
+            }
+          })
+          .catchError((e) {
+            print('开始录音失败: $e');
+            // 如果失败，恢复状态
+            if (mounted) {
+              setState(() {
+                _isSpeaking = false;
+              });
+              _setJoseState(JoseMood.error, 'Não consegui ouvir');
+              _showCustomSnackbar(
+                message: 'Falha ao ouvir: $e',
+                icon: Icons.error,
+                iconColor: Colors.redAccent,
+              );
+            }
+          });
+    } catch (e) {
+      print('开始录音失败: $e');
+      // 如果失败，恢复状态
       setState(() {
-        _isSpeaking = true;
+        _isSpeaking = false;
       });
+      _setJoseState(JoseMood.error, 'Não consegui ouvir');
 
-      try {
-        // 开始录音并订阅音频流
-        _xiaozhiService
-            .startListeningCall()
-            .then((_) {
-              if (mounted) {
-                _showCustomSnackbar(
-                  message: 'Ouvindo...',
-                  icon: Icons.mic,
-                  iconColor: Colors.greenAccent,
-                );
-              }
-            })
-            .catchError((e) {
-              print('开始录音失败: $e');
-              // 如果失败，恢复状态
-              if (mounted) {
-                setState(() {
-                  _isSpeaking = false;
-                });
-
-                _showCustomSnackbar(
-                  message: 'Falha ao ouvir: $e',
-                  icon: Icons.error,
-                  iconColor: Colors.redAccent,
-                );
-              }
-            });
-      } catch (e) {
-        print('开始录音失败: $e');
-        // 如果失败，恢复状态
-        setState(() {
-          _isSpeaking = false;
-        });
-
-        if (mounted) {
-          _showCustomSnackbar(
-            message: 'Falha ao ouvir: $e',
-            icon: Icons.error,
-            iconColor: Colors.redAccent,
-          );
-        }
+      if (mounted) {
+        _showCustomSnackbar(
+          message: 'Falha ao ouvir: $e',
+          icon: Icons.error,
+          iconColor: Colors.redAccent,
+        );
       }
     }
   }
@@ -273,7 +424,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
   // 发送打断消息
   void _sendAbortMessage() {
     // 发送打断消息
-    _xiaozhiService.sendAbortMessage();
+    _xiaozhiService?.sendAbortMessage();
 
     if (mounted) {
       _showCustomSnackbar(
@@ -305,6 +456,9 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
       ),
     );
 
+    final screenWidth = MediaQuery.of(context).size.width;
+    final avatarSize = (screenWidth * 0.72).clamp(250.0, 320.0).toDouble();
+
     return Scaffold(
       backgroundColor: Theme.of(context).colorScheme.primary,
       extendBody: true,
@@ -327,7 +481,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
             icon: const Icon(Icons.arrow_back, color: Colors.white, size: 24),
             onPressed: () {
               // 返回前停止播放
-              _xiaozhiService.stopPlayback();
+              _xiaozhiService?.stopPlayback();
               Navigator.pop(context);
             },
           ),
@@ -367,12 +521,33 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                // Avatar pixel art do José.
-                Hero(
-                  tag: 'avatar_${widget.conversation.id}',
-                  child: PixelAvatar(mood: _joseMood, size: 220),
+                // Avatar pixel art do José, maior e com balão de estado.
+                SizedBox(
+                  width: avatarSize + 20,
+                  height: avatarSize + 44,
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    alignment: Alignment.bottomCenter,
+                    children: [
+                      Positioned(
+                        bottom: 0,
+                        child: Hero(
+                          tag: 'avatar_${widget.conversation.id}',
+                          child: PixelAvatar(mood: _joseMood, size: avatarSize),
+                        ),
+                      ),
+                      Positioned(
+                        top: 0,
+                        right: 0,
+                        child: JoseStatusBubble(
+                          text: _avatarMessage,
+                          mood: _joseMood,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-                const SizedBox(height: 16),
+                const SizedBox(height: 8),
 
                 // 名称显示
                 Text(
@@ -425,11 +600,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
                       ),
                       const SizedBox(width: 8),
                       Text(
-                        _isPlayingTts
-                            ? 'José está falando...'
-                            : _isSpeaking
-                                ? 'Ouvindo...'
-                                : _statusText,
+                        _isConnected ? _avatarMessage : _statusText,
                         style: TextStyle(
                           color: _isConnected ? Colors.green : Colors.red,
                           fontSize: 16,
@@ -449,11 +620,11 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
                     fontSize: 16,
                   ),
                 ),
-                const SizedBox(height: 40),
+                const SizedBox(height: 20),
 
                 // 音频可视化
                 _buildAudioVisualizer(),
-                const SizedBox(height: 60),
+                const SizedBox(height: 24),
 
                 // 通话控制按钮
                 Padding(
@@ -484,8 +655,8 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
 
   Widget _buildAudioVisualizer() {
     return Container(
-      width: 240,
-      height: 100,
+      width: 220,
+      height: 80,
       decoration: BoxDecoration(
         color: Colors.black.withOpacity(0.2),
         borderRadius: BorderRadius.circular(24),
@@ -577,7 +748,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
     return GestureDetector(
       onTap: () async {
         // 先发送打断消息
-        await _xiaozhiService.sendAbortMessage();
+        await _xiaozhiService?.sendAbortMessage();
         // 然后返回上一级页面
         Navigator.pop(context);
       },

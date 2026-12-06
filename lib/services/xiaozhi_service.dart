@@ -89,6 +89,33 @@ class XiaozhiService {
   /// 获取实例
   static XiaozhiService? get instance => _instance;
 
+  /// Fecha a instância atual e cria uma nova com o perfil correto.
+  /// Evita que Luísa reutilize o MAC/sessão de Raniery.
+  static Future<XiaozhiService> createFresh({
+    required String websocketUrl,
+    required String macAddress,
+    required String token,
+    String? sessionId,
+  }) async {
+    await disposeInstance();
+    _instance = XiaozhiService._internal(
+      websocketUrl: websocketUrl,
+      macAddress: macAddress,
+      token: token,
+      sessionId: sessionId,
+    );
+    return _instance!;
+  }
+
+  /// Descarta a instância global e libera áudio/websocket antigos.
+  static Future<void> disposeInstance() async {
+    final old = _instance;
+    _instance = null;
+    if (old != null) {
+      await old.dispose();
+    }
+  }
+
   /// 切换到语音通话模式
   Future<void> switchToVoiceCallMode() async {
     // 如果已经在语音通话模式，直接返回
@@ -203,7 +230,7 @@ class XiaozhiService {
 
   /// 断开小智服务连接
   Future<void> disconnect() async {
-    if (!_isConnected || _webSocketManager == null) return;
+    if (_webSocketManager == null) return;
 
     try {
       // 取消音频流订阅
@@ -713,8 +740,13 @@ class XiaozhiService {
   /// 释放资源
   Future<void> dispose() async {
     await disconnect();
-    await AudioUtil.dispose();
+    await _audioStreamSubscription?.cancel();
+    _audioStreamSubscription = null;
+    // Não fecha o AudioUtil global: ele será reutilizado pelo próximo perfil.
+    await AudioUtil.stopRecording();
+    await AudioUtil.stopPlaying();
     _listeners.clear();
+    _messageListener = null;
     print('$TAG: 资源已释放');
   }
 

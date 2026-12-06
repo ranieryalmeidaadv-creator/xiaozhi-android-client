@@ -169,6 +169,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _xiaozhiService!.stopPlayback();
       _xiaozhiService!.disconnect();
     }
+    unawaited(XiaozhiService.disposeInstance());
 
     super.dispose();
   }
@@ -180,10 +181,11 @@ class _ChatScreenState extends State<ChatScreen> {
       (config) => config.id == widget.conversation.configId,
     );
 
-    _xiaozhiService = XiaozhiService(
+    _xiaozhiService = await XiaozhiService.createFresh(
       websocketUrl: xiaozhiConfig.websocketUrl,
       macAddress: xiaozhiConfig.macAddress,
       token: xiaozhiConfig.token,
+      sessionId: widget.conversation.id,
     );
 
     // 添加消息监听器
@@ -1345,11 +1347,9 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
       ),
     ).then((_) {
-      // 页面返回后，确保重新初始化服务以恢复正常对话功能
-      if (_xiaozhiService != null &&
-          widget.conversation.type == ConversationType.xiaozhi) {
-        // 重新连接服务
-        _xiaozhiService!.connect();
+      // A tela de chamada usa uma instância própria; ao voltar, recria a do chat.
+      if (mounted && widget.conversation.type == ConversationType.xiaozhi) {
+        _initXiaozhiService();
       }
     });
   }

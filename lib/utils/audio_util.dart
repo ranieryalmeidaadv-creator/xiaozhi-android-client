@@ -17,8 +17,13 @@ class AudioUtil {
   static const int SAMPLE_RATE = 16000;
   static const int CHANNELS = 1;
   static const int FRAME_DURATION = 60; // 毫秒
+  static const int _pcmFrameBytes =
+      (SAMPLE_RATE * FRAME_DURATION ~/ 1000) * 2 * CHANNELS;
 
   static final AudioRecorder _audioRecorder = AudioRecorder();
+  // Buffer acumulado entre chunks do Android: cada quadro Opus só é emitido
+  // quando temos exatamente 60 ms de PCM. Antes, o resto do chunk era perdido.
+  static final List<int> _pcmBuffer = <int>[];
   static ja.AudioPlayer? _player;
   static bool _isRecorderInitialized = false;
   static bool _isPlayerInitialized = false;
@@ -244,17 +249,15 @@ class AudioUtil {
           ),
         );
 
+        _pcmBuffer.clear();
         _isRecording = true;
         print('$TAG: 流式录音启动成功');
 
-        // 直接从流中处理数据
+        // 直接从流中处理数据, acumulando PCM até fechar um quadro de 60 ms.
         stream.listen(
           (data) async {
             if (data.isNotEmpty && data.length % 2 == 0) {
-              final opusData = await encodeToOpus(data);
-              if (opusData != null) {
-                _audioStreamController.add(opusData);
-              }
+              await _processPcmChunk(data);
             }
           },
           onError: (error) {
@@ -289,6 +292,7 @@ class AudioUtil {
     try {
       final path = await _audioRecorder.stop();
       _isRecording = false;
+      _pcmBuffer.clear();
       print('$TAG: 停止录音: $path');
       return path;
     } catch (e) {
@@ -298,41 +302,32 @@ class AudioUtil {
     }
   }
 
-  /// 将PCM数据编码为Opus格式
-  static Future<Uint8List?> encodeToOpus(Uint8List pcmData) async {
+  /// Acumula PCM e emite apenas quadros completos de 60 ms.
+  static Future<void> _processPcmChunk(Uint8List pcmData) async {
+    _pcmBuffer.addAll(pcmData);
+    while (_pcmBuffer.length >= _pcmFrameBytes) {
+      final frame = Uint8List.fromList(
+        _pcmBuffer.sublist(0, _pcmFrameBytes),
+      );
+      _pcmBuffer.removeRange(0, _pcmFrameBytes);
+      final opusData = _encodePcmFrame(frame);
+      if (opusData != null) {
+        _audioStreamController.add(opusData);
+      }
+    }
+  }
+
+  /// Codifica um quadro PCM exato de 60 ms em Opus.
+  static Uint8List? _encodePcmFrame(Uint8List pcmData) {
     try {
-      // 删除频繁日志
-      // 转换PCM数据为Int16List (小端字节序，与Android一致)
+      final samplesPerFrame = (SAMPLE_RATE * FRAME_DURATION) ~/ 1000;
       final Int16List pcmInt16 = Int16List.fromList(
         List.generate(
-          pcmData.length ~/ 2,
+          samplesPerFrame,
           (i) => (pcmData[i * 2]) | (pcmData[i * 2 + 1] << 8),
         ),
       );
-
-      // 确保数据长度符合Opus要求（必须是2.5ms、5ms、10ms、20ms、40ms或60ms的采样数）
-      final int samplesPerFrame = (SAMPLE_RATE * FRAME_DURATION) ~/ 1000;
-
-      Uint8List encoded;
-
-      // 处理过短的数据
-      if (pcmInt16.length < samplesPerFrame) {
-        // 对于过短的数据，可以通过添加静音来填充到所需长度
-        final Int16List paddedData = Int16List(samplesPerFrame);
-        for (int i = 0; i < pcmInt16.length; i++) {
-          paddedData[i] = pcmInt16[i];
-        }
-
-        // 编码填充后的数据
-        encoded = Uint8List.fromList(_encoder.encode(input: paddedData));
-      } else {
-        // 对于足够长的数据，裁剪到精确的帧长度
-        encoded = Uint8List.fromList(
-          _encoder.encode(input: pcmInt16.sublist(0, samplesPerFrame)),
-        );
-      }
-
-      return encoded;
+      return Uint8List.fromList(_encoder.encode(input: pcmInt16));
     } catch (e, stackTrace) {
       print('$TAG: Opus编码失败: $e');
       print(stackTrace);
