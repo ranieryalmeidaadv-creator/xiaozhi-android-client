@@ -109,7 +109,7 @@ class ConversationTile extends StatelessWidget {
 
   Widget _buildTypeTag(BuildContext context) {
     final bool isDify = conversation.type == ConversationType.dify;
-    String label = isDify ? '文本' : '语音';
+    String label = isDify ? 'Texto' : 'Voz';
 
     // 如果有配置ID且不为空，则显示配置名称
     if (conversation.configId.isNotEmpty) {
@@ -180,7 +180,7 @@ class ConversationTile extends StatelessWidget {
     final difference = now.difference(dateTime);
 
     if (difference.inDays > 0 && difference.inDays <= 1) {
-      return '昨天';
+      return 'Ontem';
     } else if (difference.inDays > 1 && difference.inDays <= 7) {
       return '周${_getWeekday(dateTime.weekday)}';
     } else {
