@@ -476,8 +476,8 @@ class _JosePainter extends CustomPainter {
     }
     if (mood == JoseMood.sad) {
       px(13, y + 0.4, 6, 0.8, dark);
-      px(12.4, y - 0.2, 0.9, 0.9, dark);
-      px(18.7, y - 0.2, 0.9, 0.9, dark);
+      px(12.4, y + 1.0, 0.9, 0.9, dark);
+      px(18.7, y + 1.0, 0.9, 0.9, dark);
       return;
     }
     if (mood == JoseMood.confused) {

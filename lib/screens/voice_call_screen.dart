@@ -748,7 +748,8 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
     return GestureDetector(
       onTap: () async {
         // 先发送打断消息
-        await _xiaozhiService?.sendAbortMessage();
+        final service = _xiaozhiService;
+        if (service != null) await service.sendAbortMessage();
         // 然后返回上一级页面
         Navigator.pop(context);
       },

@@ -89,25 +89,7 @@ class _ChatScreenState extends State<ChatScreen> {
       // 如果是小智对话，初始化服务
       if (widget.conversation.type == ConversationType.xiaozhi) {
         _initXiaozhiService();
-        // 添加定时器定期检查连接状态
-        _connectionCheckTimer = Timer.periodic(const Duration(seconds: 2), (
-          timer,
-        ) {
-          if (mounted && _xiaozhiService != null) {
-            final wasConnected = _xiaozhiService!.isConnected;
-
-            // 刷新UI
-            setState(() {});
-
-            // 如果状态从连接变为断开，尝试自动重连
-            if (wasConnected &&
-                !_xiaozhiService!.isConnected &&
-                _autoReconnectTimer == null) {
-              print('检测到连接断开，准备自动重连');
-              _scheduleReconnect();
-            }
-          }
-        });
+        _startConnectionCheckTimer();
 
         // 默认启用语音输入模式 (针对小智对话)
         setState(() {
@@ -119,6 +101,25 @@ class _ChatScreenState extends State<ChatScreen> {
       } else if (widget.conversation.type == ConversationType.minimax) {
         // 初始化 MiniMaxService
         _initMiniMaxService();
+      }
+    });
+  }
+
+  // 定时器 periódico de conexão; pausado durante a tela de chamada.
+  void _startConnectionCheckTimer() {
+    _connectionCheckTimer?.cancel();
+    _connectionCheckTimer = Timer.periodic(const Duration(seconds: 2), (
+      timer,
+    ) {
+      if (mounted && _xiaozhiService != null) {
+        final wasConnected = _xiaozhiService!.isConnected;
+        setState(() {});
+        if (wasConnected &&
+            !_xiaozhiService!.isConnected &&
+            _autoReconnectTimer == null) {
+          print('检测到连接断开，准备自动重连');
+          _scheduleReconnect();
+        }
       }
     });
   }
@@ -179,6 +180,7 @@ class _ChatScreenState extends State<ChatScreen> {
     final configProvider = Provider.of<ConfigProvider>(context, listen: false);
     final xiaozhiConfig = configProvider.xiaozhiConfigs.firstWhere(
       (config) => config.id == widget.conversation.configId,
+      orElse: () => configProvider.xiaozhiConfigs.first,
     );
 
     _xiaozhiService = await XiaozhiService.createFresh(
@@ -1330,12 +1332,17 @@ class _ChatScreenState extends State<ChatScreen> {
     final configProvider = Provider.of<ConfigProvider>(context, listen: false);
     final xiaozhiConfig = configProvider.xiaozhiConfigs.firstWhere(
       (config) => config.id == widget.conversation.configId,
+      orElse: () => configProvider.xiaozhiConfigs.first,
     );
 
     // 导航前停止当前音频播放
     if (_xiaozhiService != null) {
       _xiaozhiService!.stopPlayback();
     }
+
+    // Evita que o chat tente reconectar enquanto a chamada usa outra instância.
+    _connectionCheckTimer?.cancel();
+    _autoReconnectTimer?.cancel();
 
     Navigator.push(
       context,
@@ -1349,7 +1356,9 @@ class _ChatScreenState extends State<ChatScreen> {
     ).then((_) {
       // A tela de chamada usa uma instância própria; ao voltar, recria a do chat.
       if (mounted && widget.conversation.type == ConversationType.xiaozhi) {
-        _initXiaozhiService();
+        _initXiaozhiService().then((_) {
+          if (mounted) _startConnectionCheckTimer();
+        });
       }
     });
   }
