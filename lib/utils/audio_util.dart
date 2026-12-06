@@ -234,6 +234,13 @@ class AudioUtil {
             encoder: AudioEncoder.pcm16bits,
             sampleRate: SAMPLE_RATE,
             numChannels: CHANNELS,
+            // VOICE_COMMUNICATION + efeitos do Android reduzem o eco da voz
+            // do José captada pelo alto-falante durante a ligação.
+            echoCancel: true,
+            noiseSuppress: true,
+            androidConfig: AndroidRecordConfig(
+              audioSource: AndroidAudioSource.voiceCommunication,
+            ),
           ),
         );
 
