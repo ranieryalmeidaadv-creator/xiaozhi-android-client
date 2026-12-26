@@ -20,6 +20,7 @@ class ConversationProvider extends ChangeNotifier {
   late final Future<void> _ready;
   List<Map<String, dynamic>> _pendingArchives = [];
   bool _flushingArchives = false;
+  bool _flushRequested = false;
   Future<void> _dailyQueue = Future<void>.value();
 
   // 保存最后删除的会话及其消息，用于撤销删除
@@ -233,12 +234,18 @@ class ConversationProvider extends ChangeNotifier {
   /// Envia ao servidor as conversas antigas que ficaram na fila local.
   Future<void> flushPendingArchives() async {
     await _ready;
-    if (_flushingArchives || _pendingArchives.isEmpty) return;
+    if (_flushingArchives) {
+      _flushRequested = true;
+      return;
+    }
+    if (_pendingArchives.isEmpty) return;
     _flushingArchives = true;
     try {
+      final snapshot = List<Map<String, dynamic>>.from(_pendingArchives);
+      final handledKeys = snapshot.map(_archiveItemKey).toSet();
       final remaining = <Map<String, dynamic>>[];
       var stop = false;
-      for (final item in List<Map<String, dynamic>>.from(_pendingArchives)) {
+      for (final item in snapshot) {
         if (stop) {
           remaining.add(item);
           continue;
@@ -253,10 +260,18 @@ class ConversationProvider extends ChangeNotifier {
           );
         }
       }
-      _pendingArchives = remaining;
+      // Preserva itens que tenham sido enfileirados durante o envio.
+      final newItems = _pendingArchives.where(
+        (item) => !handledKeys.contains(_archiveItemKey(item)),
+      );
+      _pendingArchives = [...remaining, ...newItems];
       await _savePendingArchives();
     } finally {
       _flushingArchives = false;
+    }
+    if (_flushRequested) {
+      _flushRequested = false;
+      unawaited(flushPendingArchives());
     }
   }
 

@@ -42,6 +42,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   Timer? _autoReconnectTimer; // 自动重连定时器
   Timer? _dailyRotationTimer; // 零点/virada do dia: novo chat por perfil
   bool _rotatingDay = false;
+  bool _voiceCallOpen = false;
 
   // 语音输入相关
   bool _isVoiceInputMode = false;
@@ -208,6 +209,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   Future<void> _rotateIfDayChanged() async {
     if (!mounted ||
         _rotatingDay ||
+        _voiceCallOpen ||
         _conversation.type != ConversationType.xiaozhi) {
       return;
     }
@@ -1450,6 +1452,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     // Evita que o chat tente reconectar enquanto a chamada usa outra instância.
     _connectionCheckTimer?.cancel();
     _autoReconnectTimer?.cancel();
+    _dailyRotationTimer?.cancel();
+    _voiceCallOpen = true;
 
     Navigator.push(
       context,
@@ -1461,6 +1465,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ),
       ),
     ).then((_) async {
+      _voiceCallOpen = false;
       if (!mounted || _conversation.type != ConversationType.xiaozhi) return;
       if (_conversation.dayKey != todayDayKey()) {
         await _rotateIfDayChanged();
