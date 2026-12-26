@@ -2,25 +2,19 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import 'package:ai_assistant/models/conversation.dart';
 import 'package:ai_assistant/models/message.dart';
 import 'package:ai_assistant/models/xiaozhi_config.dart';
+import 'package:ai_assistant/services/conversation_archive_outbox.dart';
 import 'package:path_provider/path_provider.dart';
 
-enum _ArchiveResult { sent, retry, drop }
-
 class ConversationProvider extends ChangeNotifier {
-  static const String _pendingArchivesKey = 'pending_conversation_archives';
-
   List<Conversation> _conversations = [];
   Map<String, List<Message>> _messages = {};
   late final Future<void> _ready;
-  List<Map<String, dynamic>> _pendingArchives = [];
-  bool _flushingArchives = false;
-  bool _flushRequested = false;
+  final ConversationArchiveOutbox _archiveOutbox = ConversationArchiveOutbox();
   Future<void> _dailyQueue = Future<void>.value();
 
   // 保存最后删除的会话及其消息，用于撤销删除
@@ -34,7 +28,7 @@ class ConversationProvider extends ChangeNotifier {
       _conversations.where((conv) => !conv.isPinned).toList();
 
   ConversationProvider() {
-    _ready = _loadConversations();
+    _ready = _loadConversations().then((_) => _archiveOutbox.load());
     _ready.then((_) => flushPendingArchives());
   }
 
@@ -87,19 +81,6 @@ class ConversationProvider extends ChangeNotifier {
       }
     }
 
-    final pendingJson = prefs.getStringList(_pendingArchivesKey) ?? [];
-    _pendingArchives =
-        pendingJson
-            .map((json) {
-              try {
-                final decoded = jsonDecode(json);
-                if (decoded is Map<String, dynamic>) return decoded;
-              } catch (_) {}
-              return null;
-            })
-            .whereType<Map<String, dynamic>>()
-            .toList();
-
     notifyListeners();
   }
 
@@ -118,43 +99,17 @@ class ConversationProvider extends ChangeNotifier {
       final messagesJson =
           entry.value.map((message) => jsonEncode(message.toJson())).toList();
       await prefs.setStringList('messages_${entry.key}', messagesJson);
-
-      // 打印图片消息的信息
-      for (final message in entry.value) {
-        if (message.isImage) {}
-      }
     }
   }
 
-  String? _archiveUrlFromWebsocket(String websocketUrl) {
-    final uri = Uri.tryParse(websocketUrl);
-    if (uri == null || uri.host.isEmpty) return null;
-    final scheme = uri.scheme == 'wss' ? 'https' : 'http';
-    // O servidor xiaozhi expõe o WebSocket em :8000 e o HTTP em :8010.
-    final port = uri.hasPort ? (uri.port == 8000 ? 8010 : uri.port) : 8010;
-    return Uri(
-      scheme: scheme,
-      host: uri.host,
-      port: port,
-      path: '/jose/conversations/archive',
-    ).toString();
+  /// Envia ao servidor as conversas antigas que ficaram na fila local.
+  Future<void> flushPendingArchives() async {
+    await _ready;
+    await _archiveOutbox.flush();
   }
 
-  String _archiveItemKey(Map<String, dynamic> item) {
-    final payload = item['payload'];
-    if (payload is! Map) return '${item['url']}';
-    return '${item['url']}|${payload['device_id']}|${payload['day']}|${payload['conversation_id']}';
-  }
-
-  Future<void> _savePendingArchives() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList(
-      _pendingArchivesKey,
-      _pendingArchives.map((item) => jsonEncode(item)).toList(),
-    );
-  }
-
-  bool _enqueueArchive({
+  /// Enfileira um dia de mensagens de uma conversa para arquivamento no servidor.
+  bool _queueArchiveDay({
     required Conversation conversation,
     required XiaozhiConfig config,
     required String day,
@@ -173,106 +128,56 @@ class ConversationProvider extends ChangeNotifier {
         }).toList();
     if (clean.isEmpty) return false;
 
-    final archiveUrl = _archiveUrlFromWebsocket(config.websocketUrl);
+    final archiveUrl = ConversationArchiveOutbox.archiveUrlForWebsocket(
+      config.websocketUrl,
+    );
     if (archiveUrl == null) return false;
 
-    final payload = {
-      'device_id': config.macAddress,
-      'profile_name': config.name,
-      'conversation_id': conversation.id,
-      'day': day,
-      'messages': [
-        for (final message in clean)
-          {
-            'role': message.role == MessageRole.user ? 'user' : 'assistant',
-            'content': message.content.trim(),
-            'timestamp': message.timestamp.toIso8601String(),
-          },
-      ],
-    };
-    final item = {'url': archiveUrl, 'token': config.token, 'payload': payload};
-    final key = _archiveItemKey(item);
-    _pendingArchives.removeWhere((existing) => _archiveItemKey(existing) == key);
-    _pendingArchives.add(item);
+    _archiveOutbox.enqueue({
+      'url': archiveUrl,
+      'token': config.token,
+      'payload': {
+        'device_id': config.macAddress,
+        'profile_name': config.name,
+        'conversation_id': conversation.id,
+        'day': day,
+        'messages': [
+          for (final message in clean)
+            {
+              'role': message.role == MessageRole.user ? 'user' : 'assistant',
+              'content': message.content.trim(),
+              'timestamp': message.timestamp.toIso8601String(),
+            },
+        ],
+      },
+    });
     return true;
   }
 
-  Future<_ArchiveResult> _postArchive(Map<String, dynamic> item) async {
-    final url = item['url']?.toString() ?? '';
-    final token = item['token']?.toString() ?? '';
-    final payload = item['payload'];
-    if (url.isEmpty || payload is! Map) return _ArchiveResult.drop;
-    try {
-      final response = await http
-          .post(
-            Uri.parse(url),
-            headers: {
-              'Content-Type': 'application/json',
-              if (token.isNotEmpty) 'Authorization': 'Bearer $token',
-            },
-            body: jsonEncode(payload),
-          )
-          .timeout(const Duration(seconds: 20));
-      if (response.statusCode >= 200 && response.statusCode < 300) {
-        return _ArchiveResult.sent;
+  /// Agrupa as mensagens por dia local e enfileira cada grupo separadamente.
+  bool _queueArchiveByDay(
+    Conversation conversation,
+    XiaozhiConfig config,
+    Iterable<Message> messages,
+  ) {
+    final byDay = <String, List<Message>>{};
+    for (final message in messages) {
+      byDay
+          .putIfAbsent(calendarDayKey(message.timestamp), () => [])
+          .add(message);
+    }
+    var archived = false;
+    for (final day in (byDay.keys.toList()..sort())) {
+      if (_queueArchiveDay(
+        conversation: conversation,
+        config: config,
+        day: day,
+        messages: byDay[day]!,
+      )) {
+        archived = true;
       }
-      debugPrint(
-        'ConversationProvider: arquivo rejeitado (${response.statusCode}): ${response.body}',
-      );
-      if (response.statusCode == 408 ||
-          response.statusCode == 429 ||
-          response.statusCode >= 500) {
-        return _ArchiveResult.retry;
-      }
-      return _ArchiveResult.drop;
-    } catch (error) {
-      debugPrint('ConversationProvider: falha ao arquivar conversa: $error');
-      return _ArchiveResult.retry;
     }
-  }
-
-  /// Envia ao servidor as conversas antigas que ficaram na fila local.
-  Future<void> flushPendingArchives() async {
-    await _ready;
-    if (_flushingArchives) {
-      _flushRequested = true;
-      return;
-    }
-    if (_pendingArchives.isEmpty) return;
-    _flushingArchives = true;
-    try {
-      final snapshot = List<Map<String, dynamic>>.from(_pendingArchives);
-      final handledKeys = snapshot.map(_archiveItemKey).toSet();
-      final remaining = <Map<String, dynamic>>[];
-      var stop = false;
-      for (final item in snapshot) {
-        if (stop) {
-          remaining.add(item);
-          continue;
-        }
-        final result = await _postArchive(item);
-        if (result == _ArchiveResult.retry) {
-          remaining.add(item);
-          stop = true;
-        } else if (result == _ArchiveResult.drop) {
-          debugPrint(
-            'ConversationProvider: arquivo descartado pelo servidor: ${_archiveItemKey(item)}',
-          );
-        }
-      }
-      // Preserva itens que tenham sido enfileirados durante o envio.
-      final newItems = _pendingArchives.where(
-        (item) => !handledKeys.contains(_archiveItemKey(item)),
-      );
-      _pendingArchives = [...remaining, ...newItems];
-      await _savePendingArchives();
-    } finally {
-      _flushingArchives = false;
-    }
-    if (_flushRequested) {
-      _flushRequested = false;
-      unawaited(flushPendingArchives());
-    }
+    return archived;
   }
 
   Conversation _createDailyXiaozhiConversationInMemory(
@@ -326,137 +231,89 @@ class ConversationProvider extends ChangeNotifier {
     var changed = false;
     var archived = false;
 
-    // 1) Separa o que é de dias anteriores em cada conversa xiaozhi gerida.
-    final toRemoveIds = <String>{};
-    for (final conversation in List<Conversation>.from(_conversations)) {
-      if (conversation.type != ConversationType.xiaozhi) continue;
-      final config = configById[conversation.configId];
-      if (config == null) continue;
-
-      final messages = List<Message>.from(
-        _messages[conversation.id] ?? const <Message>[],
-      );
-
-      if (conversation.dayKey != today) {
-        final byDay = <String, List<Message>>{};
-        for (final message in messages) {
-          byDay
-              .putIfAbsent(calendarDayKey(message.timestamp), () => [])
-              .add(message);
-        }
-        for (final day in (byDay.keys.toList()..sort())) {
-          if (_enqueueArchive(
-            conversation: conversation,
-            config: config,
-            day: day,
-            messages: byDay[day]!,
-          )) {
-            archived = true;
-          }
-        }
-        toRemoveIds.add(conversation.id);
-        changed = true;
-        continue;
-      }
-
-      final oldByDay = <String, List<Message>>{};
-      final todays = <Message>[];
-      for (final message in messages) {
-        final day = calendarDayKey(message.timestamp);
-        if (day == today) {
-          todays.add(message);
-        } else {
-          oldByDay.putIfAbsent(day, () => []).add(message);
-        }
-      }
-      if (oldByDay.isNotEmpty) {
-        for (final day in (oldByDay.keys.toList()..sort())) {
-          if (_enqueueArchive(
-            conversation: conversation,
-            config: config,
-            day: day,
-            messages: oldByDay[day]!,
-          )) {
-            archived = true;
-          }
-        }
-        _messages[conversation.id] = todays;
-        final index = _conversations.indexWhere(
-          (item) => item.id == conversation.id,
-        );
-        if (index != -1) {
-          if (todays.isNotEmpty) {
-            final last = todays.last;
-            _conversations[index] = _conversations[index].copyWith(
-              lastMessage: last.content,
-              lastMessageTime: last.timestamp,
-            );
-          } else {
-            _conversations[index] = _conversations[index].copyWith(
-              lastMessage: '',
-            );
-          }
-        }
-        changed = true;
-      }
-    }
-
-    if (toRemoveIds.isNotEmpty) {
-      _conversations.removeWhere((item) => toRemoveIds.contains(item.id));
-      for (final id in toRemoveIds) {
-        _messages.remove(id);
-        await _removeSavedMessages(id);
-      }
-    }
-
-    // 2) Se houver mais de uma conversa de hoje para o mesmo perfil, mantém a
-    // mais recente e arquiva/remove as duplicadas.
-    final byConfigToday = <String, List<Conversation>>{};
+    // 1) Conversas de dias anteriores: arquiva (agrupado por dia) e remove.
+    final staleIds = <String>{};
     for (final conversation in _conversations) {
       if (conversation.type != ConversationType.xiaozhi) continue;
-      if (conversation.dayKey != today) continue;
-      if (!configById.containsKey(conversation.configId)) continue;
-      byConfigToday
-          .putIfAbsent(conversation.configId, () => [])
-          .add(conversation);
+      final config = configById[conversation.configId];
+      if (config == null || conversation.dayKey == today) continue;
+      if (_queueArchiveByDay(
+        conversation,
+        config,
+        _messages[conversation.id] ?? const <Message>[],
+      )) {
+        archived = true;
+      }
+      staleIds.add(conversation.id);
     }
-    for (final entry in byConfigToday.entries) {
+    if (staleIds.isNotEmpty) {
+      await _dropConversations(staleIds);
+      changed = true;
+    }
+
+    // 2) Conversas de hoje: mantém só as mensagens de hoje; as antigas vão
+    // para o arquivo (protege contra histórico legado de vários dias).
+    for (final conversation in List<Conversation>.from(_conversations)) {
+      if (conversation.type != ConversationType.xiaozhi ||
+          conversation.dayKey != today) {
+        continue;
+      }
+      final config = configById[conversation.configId];
+      if (config == null) continue;
+      final messages = _messages[conversation.id] ?? const <Message>[];
+      final oldMessages = <Message>[];
+      final todays = <Message>[];
+      for (final message in messages) {
+        if (calendarDayKey(message.timestamp) == today) {
+          todays.add(message);
+        } else {
+          oldMessages.add(message);
+        }
+      }
+      if (oldMessages.isEmpty) continue;
+      if (_queueArchiveByDay(conversation, config, oldMessages)) {
+        archived = true;
+      }
+      _messages[conversation.id] = todays;
+      _refreshConversationFromMessages(conversation.id, todays);
+      changed = true;
+    }
+
+    // 3) No máximo uma conversa de hoje por perfil: mantém a mais recente e
+    // arquiva/remove as duplicatas.
+    final byConfig = <String, List<Conversation>>{};
+    for (final conversation in _conversations) {
+      if (conversation.type != ConversationType.xiaozhi ||
+          conversation.dayKey != today ||
+          !configById.containsKey(conversation.configId)) {
+        continue;
+      }
+      byConfig.putIfAbsent(conversation.configId, () => []).add(conversation);
+    }
+    final duplicateIds = <String>{};
+    for (final entry in byConfig.entries) {
       if (entry.value.length <= 1) continue;
-      final config = configById[entry.key]!;
       entry.value.sort(
         (a, b) => b.lastMessageTime.compareTo(a.lastMessageTime),
       );
-      final duplicateIds = <String>{};
+      final config = configById[entry.key]!;
       for (final duplicate in entry.value.skip(1)) {
-        final byDay = <String, List<Message>>{};
-        for (final message in _messages[duplicate.id] ?? const <Message>[]) {
-          byDay
-              .putIfAbsent(calendarDayKey(message.timestamp), () => [])
-              .add(message);
-        }
-        for (final day in (byDay.keys.toList()..sort())) {
-          if (_enqueueArchive(
-            conversation: duplicate,
-            config: config,
-            day: day,
-            messages: byDay[day]!,
-          )) {
-            archived = true;
-          }
+        if (_queueArchiveByDay(
+          duplicate,
+          config,
+          _messages[duplicate.id] ?? const <Message>[],
+        )) {
+          archived = true;
         }
         duplicateIds.add(duplicate.id);
       }
-      if (duplicateIds.isNotEmpty) {
-        _conversations.removeWhere((item) => duplicateIds.contains(item.id));
-        for (final id in duplicateIds) {
-          _messages.remove(id);
-          await _removeSavedMessages(id);
-        }
-        changed = true;
-      }
+    }
+    if (duplicateIds.isNotEmpty) {
+      await _dropConversations(duplicateIds);
+      changed = true;
     }
 
-    // 3) Garante que cada perfil tenha a conversa de hoje.
+    // 4) Garante a conversa de hoje de cada perfil.
     final todayConfigIds = _conversations
         .where(
           (item) =>
@@ -470,14 +327,38 @@ class ConversationProvider extends ChangeNotifier {
       changed = true;
     }
 
-    if (changed) {
-      await _saveConversations();
-    }
-    if (archived) {
-      await _savePendingArchives();
-    }
+    if (changed) await _saveConversations();
+    if (archived) await _archiveOutbox.save();
     if (changed) notifyListeners();
     if (archived) unawaited(flushPendingArchives());
+  }
+
+  Future<void> _dropConversations(Iterable<String> ids) async {
+    final idSet = ids.toSet();
+    _conversations.removeWhere((item) => idSet.contains(item.id));
+    for (final id in idSet) {
+      _messages.remove(id);
+      await _removeSavedMessages(id);
+    }
+  }
+
+  void _refreshConversationFromMessages(
+    String conversationId,
+    List<Message> messages,
+  ) {
+    final index = _conversations.indexWhere(
+      (item) => item.id == conversationId,
+    );
+    if (index == -1) return;
+    if (messages.isEmpty) {
+      _conversations[index] = _conversations[index].copyWith(lastMessage: '');
+      return;
+    }
+    final last = messages.last;
+    _conversations[index] = _conversations[index].copyWith(
+      lastMessage: last.content,
+      lastMessageTime: last.timestamp,
+    );
   }
 
   /// Retorna a conversa de hoje do perfil, criando-a se ainda não existir.
@@ -485,7 +366,6 @@ class ConversationProvider extends ChangeNotifier {
     XiaozhiConfig config,
   ) async {
     await ensureDailyXiaozhiConversations([config]);
-    await _ready;
     final today = todayDayKey();
     final index = _conversations.indexWhere(
       (item) =>
@@ -558,19 +438,7 @@ class ConversationProvider extends ChangeNotifier {
       _lastDeletedConversation = _conversations[conversationIndex];
       _lastDeletedMessages = _messages[id]?.toList();
 
-      // 清理图片文件
-      try {
-        final appDir = await getApplicationDocumentsDirectory();
-        final conversationDir = Directory('${appDir.path}/conversations/$id');
-        if (await conversationDir.exists()) {
-          await conversationDir.delete(recursive: true);
-          print('已清理会话相关的图片文件: ${conversationDir.path}');
-        }
-      } catch (e) {
-        print('清理图片文件失败: $e');
-      }
-
-      // 从列表中移除
+      // 从列表中移除 (remove também mensagens salvas e imagens do diretório)
       _conversations.removeAt(conversationIndex);
       _messages.remove(id);
       await _removeSavedMessages(id);
