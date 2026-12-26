@@ -260,9 +260,12 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
     _audioVisualizerTimer?.cancel();
     _animationController.dispose();
     final service = _xiaozhiService;
+    _xiaozhiService = null;
     if (service != null) {
-      service.switchToChatMode();
-      service.stopPlayback();
+      // Fecha o WebSocket da chamada e libera a instância global; antes ele
+      // ficava aberto até a próxima tela chamar createFresh.
+      unawaited(service.stopPlayback());
+      unawaited(XiaozhiService.disposeIfCurrent(service));
     }
     super.dispose();
   }

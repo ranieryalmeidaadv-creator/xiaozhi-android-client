@@ -116,6 +116,16 @@ class XiaozhiService {
     }
   }
 
+  /// Encerra a instância informada somente se ela ainda for a global.
+  /// Também garante o disconnect de instâncias antigas que já saíram da tela.
+  static Future<void> disposeIfCurrent(XiaozhiService? service) async {
+    if (service == null) return;
+    if (identical(_instance, service)) {
+      _instance = null;
+    }
+    await service.dispose();
+  }
+
   /// 切换到语音通话模式
   Future<void> switchToVoiceCallMode() async {
     // 如果已经在语音通话模式，直接返回

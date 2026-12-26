@@ -1,5 +1,17 @@
 enum ConversationType { dify, xiaozhi, minimax }
 
+/// Dia civil local no formato YYYY-MM-DD, usado para manter uma conversa
+/// por perfil em cada dia.
+String calendarDayKey(DateTime dateTime) {
+  final local = dateTime.isUtc ? dateTime.toLocal() : dateTime;
+  final year = local.year.toString().padLeft(4, '0');
+  final month = local.month.toString().padLeft(2, '0');
+  final day = local.day.toString().padLeft(2, '0');
+  return '$year-$month-$day';
+}
+
+String todayDayKey() => calendarDayKey(DateTime.now());
+
 class Conversation {
   final String id;
   final String title;
@@ -11,6 +23,10 @@ class Conversation {
   final int unreadCount;
   final bool isPinned;
 
+  /// Dia (YYYY-MM-DD) a que esta conversa pertence. Conversas antigas sem o
+  /// campo usam a data da última mensagem como aproximação.
+  final String dayKey;
+
   Conversation({
     required this.id,
     required this.title,
@@ -20,7 +36,11 @@ class Conversation {
     required this.lastMessage,
     this.unreadCount = 0,
     this.isPinned = false,
-  });
+    String? dayKey,
+  }) : dayKey =
+           (dayKey != null && dayKey.isNotEmpty)
+               ? dayKey
+               : calendarDayKey(lastMessageTime);
 
   factory Conversation.fromJson(Map<String, dynamic> json) {
     return Conversation(
@@ -32,6 +52,7 @@ class Conversation {
       lastMessage: json['lastMessage'],
       unreadCount: json['unreadCount'] ?? 0,
       isPinned: json['isPinned'] ?? false,
+      dayKey: json['dayKey'] as String?,
     );
   }
 
@@ -45,6 +66,7 @@ class Conversation {
       'lastMessage': lastMessage,
       'unreadCount': unreadCount,
       'isPinned': isPinned,
+      'dayKey': dayKey,
     };
   }
 
@@ -56,6 +78,7 @@ class Conversation {
     String? lastMessage,
     int? unreadCount,
     bool? isPinned,
+    String? dayKey,
   }) {
     return Conversation(
       id: id,
@@ -66,6 +89,7 @@ class Conversation {
       lastMessage: lastMessage ?? this.lastMessage,
       unreadCount: unreadCount ?? this.unreadCount,
       isPinned: isPinned ?? this.isPinned,
+      dayKey: dayKey ?? this.dayKey,
     );
   }
 }

@@ -51,11 +51,7 @@ class XiaozhiConfigSelectorScreen extends StatelessWidget {
   
   void _createXiaozhiConversation(BuildContext context, XiaozhiConfig config) async {
     final conversation = await Provider.of<ConversationProvider>(context, listen: false)
-        .createConversation(
-          title: 'Conversa com ${config.name}',
-          type: ConversationType.xiaozhi,
-          configId: config.id,
-        );
+        .getOrCreateDailyXiaozhiConversation(config);
     
     if (context.mounted) {
       Navigator.pushReplacement(

@@ -30,15 +30,18 @@ class ChatScreen extends StatefulWidget {
   State<ChatScreen> createState() => _ChatScreenState();
 }
 
-class _ChatScreenState extends State<ChatScreen> {
+class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   final TextEditingController _textController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  late Conversation _conversation;
   bool _isLoading = false;
   XiaozhiService? _xiaozhiService; // 保持XiaozhiService实例
   DifyService? _difyService; // 保持DifyService实例
   MiniMaxService? _minimaxService; // 保持MiniMaxService实例
   Timer? _connectionCheckTimer; // 添加定时器检查连接状态
   Timer? _autoReconnectTimer; // 自动重连定时器
+  Timer? _dailyRotationTimer; // 零点/virada do dia: novo chat por perfil
+  bool _rotatingDay = false;
 
   // 语音输入相关
   bool _isVoiceInputMode = false;
@@ -55,6 +58,8 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
+    _conversation = widget.conversation;
+    WidgetsBinding.instance.addObserver(this);
 
     // 设置状态栏为透明并使图标为黑色
     SystemChrome.setSystemUIOverlayStyle(
@@ -81,24 +86,31 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
       );
 
+      if (_conversation.type == ConversationType.xiaozhi) {
+        await _ensureCurrentDailyConversation();
+        if (!mounted) return;
+      }
+
       Provider.of<ConversationProvider>(
         context,
         listen: false,
-      ).markConversationAsRead(widget.conversation.id);
+      ).markConversationAsRead(_conversation.id);
 
       // 如果是小智对话，初始化服务
-      if (widget.conversation.type == ConversationType.xiaozhi) {
-        _initXiaozhiService();
+      if (_conversation.type == ConversationType.xiaozhi) {
+        await _initXiaozhiService();
+        if (!mounted) return;
         _startConnectionCheckTimer();
+        _startDailyRotationTimer();
 
         // 默认启用语音输入模式 (针对小智对话)
         setState(() {
           _isVoiceInputMode = true;
         });
-      } else if (widget.conversation.type == ConversationType.dify) {
+      } else if (_conversation.type == ConversationType.dify) {
         // 初始化 DifyService
         _initDifyService();
-      } else if (widget.conversation.type == ConversationType.minimax) {
+      } else if (_conversation.type == ConversationType.minimax) {
         // 初始化 MiniMaxService
         _initMiniMaxService();
       }
@@ -156,38 +168,138 @@ class _ChatScreenState extends State<ChatScreen> {
     });
   }
 
+  XiaozhiConfig? _findXiaozhiConfig() {
+    final configProvider = Provider.of<ConfigProvider>(context, listen: false);
+    if (configProvider.xiaozhiConfigs.isEmpty) return null;
+    return configProvider.xiaozhiConfigs.firstWhere(
+      (config) => config.id == _conversation.configId,
+      orElse: () => configProvider.xiaozhiConfigs.first,
+    );
+  }
+
+  Future<void> _ensureCurrentDailyConversation() async {
+    if (_conversation.type != ConversationType.xiaozhi) return;
+    final config = _findXiaozhiConfig();
+    if (config == null) return;
+    final provider = Provider.of<ConversationProvider>(context, listen: false);
+    final current = await provider.getOrCreateDailyXiaozhiConversation(config);
+    if (!mounted) return;
+    if (current.id != _conversation.id) {
+      setState(() {
+        _conversation = current;
+      });
+    }
+  }
+
+  void _startDailyRotationTimer() {
+    _dailyRotationTimer?.cancel();
+    _dailyRotationTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      _rotateIfDayChanged();
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _rotateIfDayChanged();
+    }
+  }
+
+  Future<void> _rotateIfDayChanged() async {
+    if (!mounted ||
+        _rotatingDay ||
+        _conversation.type != ConversationType.xiaozhi) {
+      return;
+    }
+    if (_conversation.dayKey == todayDayKey()) return;
+    _rotatingDay = true;
+    try {
+      await _rotateToTodayChat();
+    } catch (error) {
+      debugPrint('ChatScreen: falha ao iniciar chat do novo dia: $error');
+    } finally {
+      _rotatingDay = false;
+    }
+  }
+
+  Future<void> _rotateToTodayChat() async {
+    final config = _findXiaozhiConfig();
+    if (config == null || !mounted) return;
+
+    _connectionCheckTimer?.cancel();
+    _autoReconnectTimer?.cancel();
+    _autoReconnectTimer = null;
+
+    final previousService = _xiaozhiService;
+    _xiaozhiService = null;
+    if (previousService != null) {
+      await previousService.stopPlayback();
+      await XiaozhiService.disposeIfCurrent(previousService);
+    }
+    if (!mounted) return;
+
+    final provider = Provider.of<ConversationProvider>(context, listen: false);
+    final newConversation = await provider.getOrCreateDailyXiaozhiConversation(
+      config,
+    );
+    if (!mounted) return;
+
+    _assistantBuffer.clear();
+    _lastUserText = '';
+    setState(() {
+      _conversation = newConversation;
+      _isLoading = false;
+    });
+    Provider.of<ConversationProvider>(
+      context,
+      listen: false,
+    ).markConversationAsRead(newConversation.id);
+
+    await _initXiaozhiService();
+    if (!mounted) return;
+    _startConnectionCheckTimer();
+    _startDailyRotationTimer();
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _textController.dispose();
     _scrollController.dispose();
     // 取消所有定时器
     _connectionCheckTimer?.cancel();
     _autoReconnectTimer?.cancel();
+    _dailyRotationTimer?.cancel();
     _waveAnimationTimer?.cancel();
 
-    // 在销毁前确保停止所有音频播放
-    if (_xiaozhiService != null) {
-      _xiaozhiService!.stopPlayback();
-      _xiaozhiService!.disconnect();
+    // 在销毁前确保停止所有音频播放 e encerra o WebSocket desta tela
+    final service = _xiaozhiService;
+    _xiaozhiService = null;
+    if (service != null) {
+      unawaited(service.stopPlayback());
+      unawaited(XiaozhiService.disposeIfCurrent(service));
     }
-    unawaited(XiaozhiService.disposeInstance());
 
     super.dispose();
   }
 
   // 初始化小智服务
   Future<void> _initXiaozhiService() async {
-    final configProvider = Provider.of<ConfigProvider>(context, listen: false);
-    final xiaozhiConfig = configProvider.xiaozhiConfigs.firstWhere(
-      (config) => config.id == widget.conversation.configId,
-      orElse: () => configProvider.xiaozhiConfigs.first,
-    );
+    final xiaozhiConfig = _findXiaozhiConfig();
+    if (xiaozhiConfig == null) return;
+
+    final previousService = _xiaozhiService;
+    _xiaozhiService = null;
+    if (previousService != null) {
+      await XiaozhiService.disposeIfCurrent(previousService);
+    }
+    if (!mounted) return;
 
     _xiaozhiService = await XiaozhiService.createFresh(
       websocketUrl: xiaozhiConfig.websocketUrl,
       macAddress: xiaozhiConfig.macAddress,
       token: xiaozhiConfig.token,
-      sessionId: widget.conversation.id,
+      sessionId: _conversation.id,
     );
 
     // 添加消息监听器
@@ -219,7 +331,7 @@ class _ChatScreenState extends State<ChatScreen> {
       // 忽略空消息
       if (content.isNotEmpty) {
         conversationProvider.addMessage(
-          conversationId: widget.conversation.id,
+          conversationId: _conversation.id,
           role: MessageRole.assistant,
           content: content,
         );
@@ -234,7 +346,7 @@ class _ChatScreenState extends State<ChatScreen> {
         // 语音消息可能有延迟，使用Future.microtask确保UI已更新
         Future.microtask(() {
           conversationProvider.addMessage(
-            conversationId: widget.conversation.id,
+            conversationId: _conversation.id,
             role: MessageRole.user,
             content: content,
           );
@@ -250,7 +362,7 @@ class _ChatScreenState extends State<ChatScreen> {
   // 初始化 DifyService
   Future<void> _initDifyService() async {
     final configProvider = Provider.of<ConfigProvider>(context, listen: false);
-    final String? configId = widget.conversation.configId;
+    final String? configId = _conversation.configId;
     DifyConfig? difyConfig;
 
     if (configId != null && configId.isNotEmpty) {
@@ -276,7 +388,7 @@ class _ChatScreenState extends State<ChatScreen> {
   // 初始化 MiniMaxService
   void _initMiniMaxService() {
     final configProvider = Provider.of<ConfigProvider>(context, listen: false);
-    final String? configId = widget.conversation.configId;
+    final String? configId = _conversation.configId;
     MiniMaxConfig? minimaxConfig;
 
     if (configId != null && configId.isNotEmpty) {
@@ -325,14 +437,14 @@ class _ChatScreenState extends State<ChatScreen> {
           statusBarBrightness: Brightness.light,
         ),
         actions: [
-          if (widget.conversation.type == ConversationType.dify ||
-              widget.conversation.type == ConversationType.minimax)
+          if (_conversation.type == ConversationType.dify ||
+              _conversation.type == ConversationType.minimax)
             IconButton(
               icon: const Icon(Icons.refresh, color: Colors.black, size: 24),
               tooltip: '开始新对话',
               onPressed: _resetConversation,
             ),
-          if (widget.conversation.type == ConversationType.xiaozhi)
+          if (_conversation.type == ConversationType.xiaozhi)
             Container(
               margin: const EdgeInsets.only(right: 12),
               decoration: BoxDecoration(
@@ -374,7 +486,7 @@ class _ChatScreenState extends State<ChatScreen> {
           },
         ),
         title:
-            widget.conversation.type == ConversationType.xiaozhi
+            _conversation.type == ConversationType.xiaozhi
                 ? Row(
                   children: [
                     Container(
@@ -404,7 +516,7 @@ class _ChatScreenState extends State<ChatScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          widget.conversation.title,
+                          _conversation.title,
                           style: const TextStyle(
                             color: Colors.black,
                             fontWeight: FontWeight.bold,
@@ -439,10 +551,10 @@ class _ChatScreenState extends State<ChatScreen> {
                 )
                 : Consumer<ConfigProvider>(
                   builder: (context, configProvider, child) {
-                    final String? configId = widget.conversation.configId;
-                    String configName = widget.conversation.title;
+                    final String? configId = _conversation.configId;
+                    String configName = _conversation.title;
                     final bool isMinimax =
-                        widget.conversation.type == ConversationType.minimax;
+                        _conversation.type == ConversationType.minimax;
                     final MaterialColor themeColor =
                         isMinimax ? Colors.teal : Colors.blue;
 
@@ -539,7 +651,7 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
       body: Column(
         children: [
-          if (widget.conversation.type == ConversationType.xiaozhi)
+          if (_conversation.type == ConversationType.xiaozhi)
             _buildXiaozhiInfo(),
           Expanded(child: _buildMessageList()),
           _buildInputArea(),
@@ -551,7 +663,7 @@ class _ChatScreenState extends State<ChatScreen> {
   Widget _buildXiaozhiInfo() {
     final configProvider = Provider.of<ConfigProvider>(context);
     final xiaozhiConfig = configProvider.xiaozhiConfigs.firstWhere(
-      (config) => config.id == widget.conversation.configId,
+      (config) => config.id == _conversation.configId,
       orElse:
           () => XiaozhiConfig(
             id: '',
@@ -676,7 +788,7 @@ class _ChatScreenState extends State<ChatScreen> {
   Widget _buildMessageList() {
     return Consumer<ConversationProvider>(
       builder: (context, provider, child) {
-        final messages = provider.getMessages(widget.conversation.id);
+        final messages = provider.getMessages(_conversation.id);
 
         if (messages.isEmpty) {
           return Center(
@@ -707,7 +819,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   timestamp: DateTime.now(),
                 ),
                 isThinking: true,
-                conversationType: widget.conversation.type,
+                conversationType: _conversation.type,
               );
             }
 
@@ -718,7 +830,7 @@ class _ChatScreenState extends State<ChatScreen> {
               child: MessageBubble(
                 key: ValueKey(message.id),
                 message: message,
-                conversationType: widget.conversation.type,
+                conversationType: _conversation.type,
               ),
             );
           },
@@ -732,7 +844,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
     // 根据状态决定显示文本输入还是语音输入
     if (_isVoiceInputMode &&
-        widget.conversation.type == ConversationType.xiaozhi) {
+        _conversation.type == ConversationType.xiaozhi) {
       return _buildVoiceInputArea();
     } else {
       return _buildTextInputArea(hasText);
@@ -812,7 +924,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     onChanged: (_) => setState(() {}),
                   ),
                 ),
-                if (widget.conversation.type == ConversationType.dify &&
+                if (_conversation.type == ConversationType.dify &&
                     !hasText)
                   IconButton(
                     icon: const Icon(
@@ -826,7 +938,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     splashRadius: 22,
                   ),
                 _buildSendButton(hasText),
-                if (widget.conversation.type == ConversationType.xiaozhi &&
+                if (_conversation.type == ConversationType.xiaozhi &&
                     !hasText)
                   IconButton(
                     icon: const Icon(
@@ -1050,7 +1162,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   // 开始录音
   void _startRecording() async {
-    if (widget.conversation.type != ConversationType.xiaozhi ||
+    if (_conversation.type != ConversationType.xiaozhi ||
         _xiaozhiService == null) {
       _showCustomSnackbar('语音功能仅适用于小智对话');
       setState(() {
@@ -1163,12 +1275,12 @@ class _ChatScreenState extends State<ChatScreen> {
       listen: false,
     );
 
-    if (widget.conversation.type == ConversationType.minimax) {
-      final sessionId = widget.conversation.id;
+    if (_conversation.type == ConversationType.minimax) {
+      final sessionId = _conversation.id;
       _minimaxService?.clearConversation(sessionId);
 
       await conversationProvider.addMessage(
-        conversationId: widget.conversation.id,
+        conversationId: _conversation.id,
         role: MessageRole.system,
         content: '--- 开始新对话 ---',
       );
@@ -1176,14 +1288,14 @@ class _ChatScreenState extends State<ChatScreen> {
       _showCustomSnackbar('已开始新对话');
     } else if (_difyService != null) {
       // 使用会话的ID作为sessionId，确保与发送消息时使用相同的标识符
-      final sessionId = widget.conversation.id;
+      final sessionId = _conversation.id;
 
       // 清除当前会话的conversation_id
       await _difyService!.clearConversation(sessionId);
 
       // 添加系统消息表明这是一个新对话
       await conversationProvider.addMessage(
-        conversationId: widget.conversation.id,
+        conversationId: _conversation.id,
         role: MessageRole.system,
         content: '--- 开始新对话 ---',
       );
@@ -1207,7 +1319,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
     // Add user message
     await conversationProvider.addMessage(
-      conversationId: widget.conversation.id,
+      conversationId: _conversation.id,
       role: MessageRole.user,
       content: message,
     );
@@ -1221,7 +1333,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _scrollToBottom();
 
     try {
-      if (widget.conversation.type == ConversationType.minimax) {
+      if (_conversation.type == ConversationType.minimax) {
         if (_minimaxService == null) {
           _initMiniMaxService();
         }
@@ -1230,7 +1342,7 @@ class _ChatScreenState extends State<ChatScreen> {
           throw Exception("未设置MiniMax配置，请先在设置中配置MiniMax API");
         }
 
-        final sessionId = widget.conversation.id;
+        final sessionId = _conversation.id;
 
         final response = await _minimaxService!.sendMessage(
           message,
@@ -1241,11 +1353,11 @@ class _ChatScreenState extends State<ChatScreen> {
         if (!mounted) return;
 
         await conversationProvider.addMessage(
-          conversationId: widget.conversation.id,
+          conversationId: _conversation.id,
           role: MessageRole.assistant,
           content: response,
         );
-      } else if (widget.conversation.type == ConversationType.dify) {
+      } else if (_conversation.type == ConversationType.dify) {
         if (_difyService == null) {
           await _initDifyService();
         }
@@ -1255,7 +1367,7 @@ class _ChatScreenState extends State<ChatScreen> {
         }
 
         // 使用会话的ID作为sessionId，使每次请求保持相同的对话上下文
-        final sessionId = widget.conversation.id;
+        final sessionId = _conversation.id;
 
         // 使用阻塞式响应
         final response = await _difyService!.sendMessage(
@@ -1269,7 +1381,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
         // 添加助手回复
         await conversationProvider.addMessage(
-          conversationId: widget.conversation.id,
+          conversationId: _conversation.id,
           role: MessageRole.assistant,
           content: response,
         );
@@ -1301,7 +1413,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
       // Add error message
       await conversationProvider.addMessage(
-        conversationId: widget.conversation.id,
+        conversationId: _conversation.id,
         role: MessageRole.assistant,
         content: '发生错误: ${e.toString()}',
       );
@@ -1329,11 +1441,8 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   void _navigateToVoiceCall() {
-    final configProvider = Provider.of<ConfigProvider>(context, listen: false);
-    final xiaozhiConfig = configProvider.xiaozhiConfigs.firstWhere(
-      (config) => config.id == widget.conversation.configId,
-      orElse: () => configProvider.xiaozhiConfigs.first,
-    );
+    final xiaozhiConfig = _findXiaozhiConfig();
+    if (xiaozhiConfig == null) return;
 
     // 导航前停止当前音频播放
     if (_xiaozhiService != null) {
@@ -1349,17 +1458,28 @@ class _ChatScreenState extends State<ChatScreen> {
       MaterialPageRoute(
         builder:
             (context) => VoiceCallScreen(
-              conversation: widget.conversation,
+              conversation: _conversation,
               xiaozhiConfig: xiaozhiConfig,
             ),
       ),
-    ).then((_) {
-      // A tela de chamada usa uma instância própria; ao voltar, recria a do chat.
-      if (mounted && widget.conversation.type == ConversationType.xiaozhi) {
-        _initXiaozhiService().then((_) {
-          if (mounted) _startConnectionCheckTimer();
-        });
+    ).then((_) async {
+      if (!mounted || _conversation.type != ConversationType.xiaozhi) return;
+      if (_conversation.dayKey != todayDayKey()) {
+        await _rotateIfDayChanged();
+        if (!mounted) return;
+        if (_conversation.dayKey != todayDayKey()) {
+          await _initXiaozhiService();
+          if (!mounted) return;
+          _startConnectionCheckTimer();
+          _startDailyRotationTimer();
+        }
+        return;
       }
+      // A tela de chamada usa uma instância própria; ao voltar, recria a do chat.
+      await _initXiaozhiService();
+      if (!mounted) return;
+      _startConnectionCheckTimer();
+      _startDailyRotationTimer();
     });
   }
 
@@ -1597,7 +1717,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _pickImage(bool fromGallery) async {
-    if (widget.conversation.type != ConversationType.dify) {
+    if (_conversation.type != ConversationType.dify) {
       _showCustomSnackbar('图片上传功能仅适用于Dify对话');
       return;
     }
@@ -1633,7 +1753,7 @@ class _ChatScreenState extends State<ChatScreen> {
       // 获取应用的文档目录
       final appDir = await getApplicationDocumentsDirectory();
       final conversationDir = Directory(
-        '${appDir.path}/conversations/${widget.conversation.id}/images',
+        '${appDir.path}/conversations/${_conversation.id}/images',
       );
       await conversationDir.create(recursive: true);
 
@@ -1649,7 +1769,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
       print('图片已保存到永久存储: $localPath');
 
-      final sessionId = widget.conversation.id;
+      final sessionId = _conversation.id;
 
       // 在消息列表中显示用户上传的图片消息
       final conversationProvider = Provider.of<ConversationProvider>(
@@ -1659,7 +1779,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
       // 添加用户消息，使用永久存储的路径
       await conversationProvider.addMessage(
-        conversationId: widget.conversation.id,
+        conversationId: _conversation.id,
         role: MessageRole.user,
         content: "[图片上传中...]",
         isImage: true,
@@ -1677,7 +1797,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
         // 更新最后一条用户消息为实际的图片消息
         await conversationProvider.updateLastUserMessage(
-          conversationId: widget.conversation.id,
+          conversationId: _conversation.id,
           content: messageContent,
           fileId: fileId,
           isImage: true,
@@ -1692,7 +1812,7 @@ class _ChatScreenState extends State<ChatScreen> {
         );
 
         await conversationProvider.addMessage(
-          conversationId: widget.conversation.id,
+          conversationId: _conversation.id,
           role: MessageRole.assistant,
           content: chatResponse,
         );
@@ -1709,7 +1829,7 @@ class _ChatScreenState extends State<ChatScreen> {
         listen: false,
       );
       await conversationProvider.addMessage(
-        conversationId: widget.conversation.id,
+        conversationId: _conversation.id,
         role: MessageRole.assistant,
         content: '图片上传失败: ${e.toString()}',
       );

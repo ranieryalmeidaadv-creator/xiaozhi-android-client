@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import 'package:ai_assistant/providers/config_provider.dart';
 import 'package:ai_assistant/providers/conversation_provider.dart';
 import 'package:ai_assistant/models/conversation.dart';
 import 'package:ai_assistant/screens/chat_screen.dart';
@@ -18,13 +20,83 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _selectedIndex = 0;
   final FocusNode _searchFocusNode = FocusNode();
+  Timer? _midnightTimer;
+  ConfigProvider? _configProvider;
+  bool _syncingDaily = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _attachConfigListener();
+      _syncDailyChats();
+      _scheduleNextMidnightSync();
+    });
+  }
+
+  void _attachConfigListener() {
+    final configProvider = Provider.of<ConfigProvider>(context, listen: false);
+    if (!identical(_configProvider, configProvider)) {
+      _configProvider?.removeListener(_handleConfigChanged);
+      _configProvider = configProvider..addListener(_handleConfigChanged);
+    }
+  }
+
+  void _handleConfigChanged() {
+    if (_configProvider?.isLoaded ?? false) {
+      _syncDailyChats();
+    }
+  }
+
+  Future<void> _syncDailyChats() async {
+    if (!mounted || _syncingDaily) return;
+    final configProvider = Provider.of<ConfigProvider>(context, listen: false);
+    if (!configProvider.isLoaded) return;
+    _syncingDaily = true;
+    try {
+      final provider = Provider.of<ConversationProvider>(
+        context,
+        listen: false,
+      );
+      await provider.ensureDailyXiaozhiConversations(
+        configProvider.xiaozhiConfigs,
+      );
+      await provider.flushPendingArchives();
+    } catch (error) {
+      debugPrint('HomeScreen: falha ao sincronizar chats diários: $error');
+    } finally {
+      _syncingDaily = false;
+    }
+  }
+
+  void _scheduleNextMidnightSync() {
+    _midnightTimer?.cancel();
+    final now = DateTime.now();
+    final nextMidnight = DateTime(now.year, now.month, now.day + 1, 0, 0, 5);
+    _midnightTimer = Timer(nextMidnight.difference(now), () {
+      _syncDailyChats();
+      _scheduleNextMidnightSync();
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _syncDailyChats();
+      _scheduleNextMidnightSync();
+    }
+  }
 
   @override
   void dispose() {
     _searchFocusNode.dispose();
+    _midnightTimer?.cancel();
+    _configProvider?.removeListener(_handleConfigChanged);
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
