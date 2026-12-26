@@ -244,8 +244,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
     if (!mounted) return;
 
-    _assistantBuffer.clear();
-    _lastUserText = '';
     setState(() {
       _conversation = newConversation;
       _isLoading = false;
